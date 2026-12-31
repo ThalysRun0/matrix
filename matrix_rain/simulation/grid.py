@@ -73,12 +73,18 @@ class GridState:
         trail_color_id: ColorId,
         stream_id: int,
         head_color_id: ColorId = ColorId.HEAD,
+        trail_fade_duration: float | None = None,
     ) -> None:
         previous = self._stream_positions.get(stream_id)
         if previous is not None and previous != (col, row):
             previous_cell = self.get(*previous)
             if previous_cell is not None and previous_cell.color_id == ColorId.HEAD:
                 previous_cell.color_id = trail_color_id
+                if trail_fade_duration is not None:
+                    # Give the demoted head a full, energy-scaled trail life
+                    # starting now rather than inheriting the head's age.
+                    previous_cell.fade_duration = max(0.05, float(trail_fade_duration))
+                    previous_cell.age = 0.0
                 previous_cell.dirty = True
 
         self.set_cell(

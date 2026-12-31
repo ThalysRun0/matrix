@@ -1,14 +1,15 @@
-# Matrix Network Rain
+# Matrix Network / Audio Rain
 
-A Matrix-style glyph rain driven by `tcpdump` summaries.
+A Matrix-style glyph rain driven by either `tcpdump` summaries or a live audio spectrum.
 
-The active application is now split into:
+The active application is split into:
 
 - `matrix_rain/sources/` — stdin, direct `tcpdump`, replay, and dummy packet sources
 - `matrix_rain/packet_parser.py` — pure tcpdump-line parser
-- `matrix_rain/simulation/` — renderer-independent flows, grid cells, zero intro, and timing
+- `matrix_rain/simulation/` — renderer-independent flows, grid cells, zero intro, timing, and the audio rain engine
+- `matrix_rain/audio/` — device discovery/resolution, pure NumPy FFT analyzer, PortAudio capture, and deterministic fake audio
 - `matrix_rain/rendering/` — dummy, Pygame, and OpenGL renderers
-- `matrix_rain/cli.py` and `matrix_rain/app.py` — command-line parsing and application loop
+- `matrix_rain/cli.py` and `matrix_rain/app.py` — command-line parsing and the mode-neutral application loop
 
 The old root scripts (`02_main.py`, `main_init.py`, `old_main.py`, `test*.py`) are historical prototypes and are not the active entry point.
 
@@ -39,6 +40,16 @@ python -m pip install -r requirements-dev.txt
 ```
 
 The OpenGL backend uses the GLFW/PyOpenGL/FreeType packages already included by `requirements-gl.txt` if you prefer to install only the extra GL dependencies.
+
+Audio-spectrum input is optional and lives in `requirements-audio.txt`:
+
+```bash
+python -m pip install -r requirements-audio.txt
+# Debian/Ubuntu may also need the system PortAudio library:
+sudo apt install libportaudio2
+```
+
+The pure FFT analyzer, device-name resolver, fake audio input, and all audio unit tests work **without** `sounddevice`; it is only required to capture real microphones or monitor/loopback devices.
 
 ---
 
@@ -126,6 +137,59 @@ python main.py --source dummy --renderer gl --width 1280 --height 720
 python main.py --source dummy --renderer dummy --frames 600 --benchmark
 ```
 
+### Audio spectrum mode
+
+Use `--mode audio` to drive the rain from an audio spectrum instead of packets. Low frequencies drive the left columns and high frequencies the right; amplitude controls fall speed, trail length, and brightness. The same zero loading wall, zero intro, and renderers are reused, and no renderer-specific audio code is involved.
+
+First list the devices PortAudio can see:
+
+```bash
+python main.py --list-audio-devices
+```
+
+Select an input with `--audio-device`. It accepts `default`, `fake`, `monitor`, an integer device index, or a case-insensitive name substring:
+
+```bash
+# Deterministic synthetic audio — no hardware, great for demos/tests
+python main.py --mode audio --audio-device fake --renderer pygame
+
+# System default input (microphone / default PipeWire source)
+python main.py --mode audio --audio-device default --renderer pygame
+
+# A specific PortAudio index or name substring
+python main.py --mode audio --audio-device 5
+python main.py --mode audio --audio-device ALC1220
+
+# Desktop playback via a PipeWire/PulseAudio monitor/loopback source
+python main.py --mode audio --audio-device monitor --renderer pygame
+```
+
+If `monitor` is not visible through PortAudio (common on newer PipeWire setups), inspect sources with `pactl list sources short`; the resolver prints the available input devices and the same hint. A `parec`/PulseAudio fallback backend is planned but not required for the current version.
+
+Headless deterministic audio benchmark:
+
+```bash
+python main.py --mode audio --audio-device fake --renderer dummy \
+  --width 768 --height 864 --frames 600 --benchmark
+```
+
+Audio tuning options (all have safe defaults):
+
+```text
+--audio-sample-rate 48000
+--audio-block-size 1024
+--audio-fft-size 2048
+--audio-bands N          # defaults to the grid column count
+--audio-min-hz 30
+--audio-max-hz 16000
+--audio-sensitivity 1.25
+--audio-smoothing 0.82   # release smoothing in [0, 1)
+--audio-mapping rain     # 'bars' is reserved for a later version
+--audio-idle-rain / --no-audio-idle-rain
+```
+
+Silence keeps sparse slow rain by default; pass `--no-audio-idle-rain` to make silent columns dormant. Audio mode ignores the packet `--source` options.
+
 ### Other useful options
 
 ```text
@@ -166,7 +230,15 @@ python -m pytest tests/test_simulation.py tests/test_zero_intro.py -q
 python -m pytest tests/test_architecture.py -q
 python -m pytest tests/test_dummy_renderer.py -q
 python -m pytest tests/test_headless_pygame_smoke.py -q
+
+# Audio feature (no real audio hardware required)
+python -m pytest tests/test_audio_devices.py -q
+python -m pytest tests/test_audio_analyzer.py -q
+python -m pytest tests/test_audio_simulation.py -q
+python -m pytest tests/test_audio_app.py -q
 ```
+
+The audio device resolver, FFT analyzer, and audio simulation are all tested with fake device lists, generated sine waves, and deterministic spectra. The `fake` audio device drives the full application loop without hardware.
 
 ---
 
@@ -196,6 +268,16 @@ python main.py \
   --height 864 \
   --frames 600 \
   --benchmark
+```
+
+Audio-mode dummy benchmark (FFT + audio simulation, no graphics):
+
+```bash
+python main.py \
+  --mode audio --audio-device fake \
+  --renderer dummy \
+  --width 768 --height 864 \
+  --frames 600 --benchmark
 ```
 
 The original implementation measured approximately `65–91 ms/frame` in the same headless environment. The cached renderer and renderer-independent simulation are substantially faster; record current numbers after changes rather than treating the old baseline as a live benchmark.

@@ -1,0 +1,12 @@
+# Optional audio-spectrum input for `--mode audio` (see
+# .opencode/implements/10-audio-spectrum-visualizer.md).
+#
+# sounddevice talks to PortAudio. On Debian/Ubuntu-like systems you may also
+# need the system PortAudio library:
+#
+#   sudo apt install libportaudio2
+#
+# The pure FFT analyzer, device resolver, fake input, and audio simulation do
+# not require sounddevice; it is only needed to capture real audio devices.
+-r requirements.txt
+sounddevice==0.5.6

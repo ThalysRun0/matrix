@@ -1,15 +1,26 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
+from .audio.devices import AudioSetupError
 from .config import (
+    DEFAULT_AUDIO_BLOCK_SIZE,
+    DEFAULT_AUDIO_FFT_SIZE,
+    DEFAULT_AUDIO_MAX_HZ,
+    DEFAULT_AUDIO_MIN_HZ,
+    DEFAULT_AUDIO_SAMPLE_RATE,
+    DEFAULT_AUDIO_SENSITIVITY,
+    DEFAULT_AUDIO_SMOOTHING,
     DEFAULT_FONT_SIZE,
     DEFAULT_FPS,
     DEFAULT_GRID_SEP,
     DEFAULT_SCREEN_HEIGHT,
     DEFAULT_SCREEN_WIDTH,
+    AUDIO_MAPPINGS,
     AppConfig,
+    AudioConfig,
     RenderConfig,
     ScreenConfig,
     SimulationConfig,
@@ -41,7 +52,16 @@ def non_negative_int(value: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="matrix-rain",
-        description="Network-traffic-driven Matrix rain visualizer.",
+        description="Network-traffic and audio-spectrum Matrix rain visualizer.",
+    )
+
+    mode = parser.add_argument_group("mode")
+    mode.add_argument(
+        "--mode",
+        choices=("network", "audio"),
+        default="network",
+        help="Input mode: packet-driven network rain or audio-spectrum rain "
+        "(default: network).",
     )
 
     screen = parser.add_argument_group("screen")
@@ -52,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     screen.add_argument("--fps", type=positive_int, default=DEFAULT_FPS)
     screen.add_argument("--fullscreen", action="store_true", default=False)
 
-    source = parser.add_argument_group("packet source")
+    source = parser.add_argument_group("packet source (network mode)")
     source.add_argument(
         "--source",
         choices=("stdin", "tcpdump", "dummy", "replay"),
@@ -61,6 +81,66 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--iface", action="append", default=None)
     source.add_argument("--replay-file", type=Path, default=None)
     source.add_argument("--loop-replay", action="store_true", default=False)
+
+    audio = parser.add_argument_group("audio (audio mode)")
+    audio.add_argument(
+        "--audio-device",
+        default="default",
+        help="Audio input: 'default', 'fake', 'monitor', a device index, or a "
+        "device-name substring (default: default).",
+    )
+    audio.add_argument(
+        "--list-audio-devices",
+        action="store_true",
+        default=False,
+        help="List usable audio input/output devices and exit.",
+    )
+    audio.add_argument(
+        "--audio-sample-rate",
+        type=positive_int,
+        default=DEFAULT_AUDIO_SAMPLE_RATE,
+    )
+    audio.add_argument(
+        "--audio-block-size",
+        type=positive_int,
+        default=DEFAULT_AUDIO_BLOCK_SIZE,
+    )
+    audio.add_argument(
+        "--audio-fft-size",
+        type=positive_int,
+        default=DEFAULT_AUDIO_FFT_SIZE,
+    )
+    audio.add_argument(
+        "--audio-bands",
+        type=positive_int,
+        default=None,
+        help="Analyzer band count; defaults to the grid column count.",
+    )
+    audio.add_argument("--audio-min-hz", type=float, default=DEFAULT_AUDIO_MIN_HZ)
+    audio.add_argument("--audio-max-hz", type=float, default=DEFAULT_AUDIO_MAX_HZ)
+    audio.add_argument(
+        "--audio-sensitivity",
+        type=float,
+        default=DEFAULT_AUDIO_SENSITIVITY,
+    )
+    audio.add_argument(
+        "--audio-smoothing",
+        type=float,
+        default=DEFAULT_AUDIO_SMOOTHING,
+        help="Release smoothing in [0, 1); higher values fall more slowly.",
+    )
+    audio.add_argument(
+        "--audio-mapping",
+        choices=AUDIO_MAPPINGS,
+        default="rain",
+        help="Audio visualization mapping (v1 implements 'rain').",
+    )
+    audio.add_argument(
+        "--audio-idle-rain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep sparse rain moving during silence (default: enabled).",
+    )
 
     renderer = parser.add_argument_group("renderer")
     renderer.add_argument("--renderer", choices=("dummy", "pygame", "gl"), default="pygame")
@@ -82,6 +162,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _audio_config_from_args(args: argparse.Namespace) -> AudioConfig:
+    return AudioConfig(
+        device=args.audio_device,
+        sample_rate=args.audio_sample_rate,
+        block_size=args.audio_block_size,
+        fft_size=args.audio_fft_size,
+        band_count=args.audio_bands,
+        min_hz=args.audio_min_hz,
+        max_hz=args.audio_max_hz,
+        sensitivity=args.audio_sensitivity,
+        smoothing=args.audio_smoothing,
+        mapping=args.audio_mapping,
+        idle_rain=args.audio_idle_rain,
+    )
+
+
 def parse_config(argv: list[str] | None = None) -> AppConfig:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -94,12 +190,22 @@ def parse_config(argv: list[str] | None = None) -> AppConfig:
         fps=args.fps,
         fullscreen=args.fullscreen,
     )
+
+    audio_config = _audio_config_from_args(args)
+
     try:
         screen_config.validate()
+        audio_config.validate()
     except ValueError as exc:
         parser.error(str(exc))
 
-    if args.source == "replay" and args.replay_file is None:
+    # Packet-source validation only applies to network mode; audio mode
+    # ignores the packet source options entirely.
+    if (
+        args.mode == "network"
+        and args.source == "replay"
+        and args.replay_file is None
+    ):
         parser.error("--replay-file is required when --source replay")
 
     return AppConfig(
@@ -118,14 +224,28 @@ def parse_config(argv: list[str] | None = None) -> AppConfig:
         ),
         frames=args.frames,
         benchmark=args.benchmark,
+        mode=args.mode,
+        audio=audio_config,
+        list_audio_devices=args.list_audio_devices,
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     config = parse_config(argv)
 
+    if config.list_audio_devices:
+        # Imported lazily so `--list-audio-devices` stays light and never opens
+        # a renderer window.
+        from .audio.devices import print_device_listing
+
+        return print_device_listing()
+
     # Imported here so `matrix_rain.cli` remains usable for config tests
     # without importing pygame or the application loop.
     from .app import run
 
-    return run(config)
+    try:
+        return run(config)
+    except AudioSetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2

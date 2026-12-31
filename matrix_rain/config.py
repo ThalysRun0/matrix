@@ -11,6 +11,15 @@ DEFAULT_GRID_SEP = 1
 DEFAULT_FPS = 60
 DEFAULT_MAX_STREAMS_MULTIPLIER = 3
 
+DEFAULT_AUDIO_SAMPLE_RATE = 48000
+DEFAULT_AUDIO_BLOCK_SIZE = 1024
+DEFAULT_AUDIO_FFT_SIZE = 2048
+DEFAULT_AUDIO_MIN_HZ = 30.0
+DEFAULT_AUDIO_MAX_HZ = 16000.0
+DEFAULT_AUDIO_SENSITIVITY = 1.25
+DEFAULT_AUDIO_SMOOTHING = 0.82
+AUDIO_MAPPINGS = ("rain", "bars")
+
 
 @dataclass(frozen=True)
 class ScreenConfig:
@@ -118,6 +127,46 @@ class SimulationConfig:
 
 
 @dataclass(frozen=True)
+class AudioConfig:
+    """Configuration for the audio-spectrum input mode."""
+
+    device: str = "default"
+    sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE
+    block_size: int = DEFAULT_AUDIO_BLOCK_SIZE
+    fft_size: int = DEFAULT_AUDIO_FFT_SIZE
+    # None means "match the resolved grid column count".
+    band_count: int | None = None
+    min_hz: float = DEFAULT_AUDIO_MIN_HZ
+    max_hz: float = DEFAULT_AUDIO_MAX_HZ
+    sensitivity: float = DEFAULT_AUDIO_SENSITIVITY
+    smoothing: float = DEFAULT_AUDIO_SMOOTHING
+    mapping: str = "rain"
+    idle_rain: bool = True
+
+    def validate(self) -> None:
+        if self.sample_rate < 1:
+            raise ValueError("audio sample rate must be at least 1")
+        if self.block_size < 1:
+            raise ValueError("audio block size must be at least 1")
+        if self.fft_size < 2:
+            raise ValueError("audio fft size must be at least 2")
+        if self.band_count is not None and self.band_count < 1:
+            raise ValueError("audio bands must be at least 1")
+        if self.min_hz <= 0:
+            raise ValueError("audio min-hz must be greater than zero")
+        if self.max_hz <= self.min_hz:
+            raise ValueError("audio max-hz must be greater than min-hz")
+        if self.sensitivity <= 0:
+            raise ValueError("audio sensitivity must be greater than zero")
+        if not 0.0 <= self.smoothing < 1.0:
+            raise ValueError("audio smoothing must be in the range [0, 1)")
+        if self.mapping not in AUDIO_MAPPINGS:
+            raise ValueError(
+                f"audio mapping must be one of {', '.join(AUDIO_MAPPINGS)}"
+            )
+
+
+@dataclass(frozen=True)
 class AppConfig:
     screen: ScreenConfig
     source: SourceConfig
@@ -125,3 +174,6 @@ class AppConfig:
     simulation: SimulationConfig = SimulationConfig()
     frames: int | None = None
     benchmark: bool = False
+    mode: str = "network"
+    audio: AudioConfig = AudioConfig()
+    list_audio_devices: bool = False
