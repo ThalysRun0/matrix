@@ -27,6 +27,7 @@ class ColorId(str, Enum):
     ICMP6 = "ICMP6"
     OTHER = "OTHER"
     AMBIENT = "AMBIENT"
+    SPECTRUM = "SPECTRUM"
 
 
 @dataclass(frozen=True)

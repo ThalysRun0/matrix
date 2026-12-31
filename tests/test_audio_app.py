@@ -138,3 +138,34 @@ def test_fake_audio_pygame_headless_smoke():
         "--frames", "60",
     ])
     assert result == 0
+
+
+def test_pygame_renders_spectrum_red_cap():
+    from matrix_rain.config import ScreenConfig
+    from matrix_rain.model import CellSnapshot, ColorId, MatrixSnapshot, SimulationStats
+    from matrix_rain.rendering.pygame_renderer import PygameMatrixRenderer
+
+    renderer = PygameMatrixRenderer(bloom=False)
+    try:
+        metrics = renderer.open(ScreenConfig(width=320, height=240))
+        snapshot = MatrixSnapshot(
+            cols=metrics.cols,
+            rows=metrics.row_count,
+            stats=SimulationStats(),
+            cells=[
+                CellSnapshot(
+                    col=0,
+                    row=0,
+                    glyph="0",
+                    color_id=ColorId.SPECTRUM,
+                    brightness=1.0,
+                    age=0.0,
+                    is_head=False,
+                )
+            ],
+        )
+        # Must not raise (palette + colored glyph cache understand SPECTRUM).
+        renderer.render(snapshot)
+        renderer.present()
+    finally:
+        renderer.close()

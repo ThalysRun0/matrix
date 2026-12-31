@@ -37,6 +37,28 @@ _SILENCE_THRESHOLD = 0.04
 _BASS_CUTOFF = 0.22
 _TREBLE_START = 0.72
 
+# Top spectrum bars: only columns whose band energy clears this are painted
+# red. Each active column grows a vertical red run from the first visible row;
+# released cells hold red briefly, then are recolored to the column's normal
+# trail color and fade with the rest of the rain.
+_SPECTRUM_THRESHOLD = 0.22
+_SPECTRUM_RED_HOLD = 0.16
+_SPECTRUM_GREEN_FADE = 0.75
+_SPECTRUM_MIN_BRIGHTNESS = 0.5
+
+# Balanced default bar height: ~30% of the grid rows, clamped to 4..16 glyphs.
+_SPECTRUM_BAR_MAX_FRACTION = 0.30
+_SPECTRUM_BAR_MIN_ROWS = 4
+_SPECTRUM_BAR_HARD_MAX = 16
+# Gamma < 1 lengthens mid-energy bars so moderate bands stay visible.
+_SPECTRUM_BAR_GAMMA = 0.7
+
+# A bright column head crossing a red spectrum bar is accelerated ("runaway")
+# and pushed down to the bar's lower red tip. This is the fast step cadence
+# and the per-update safety cap on how many bar rows one burst may cover.
+_RUNAWAY_STEP_INTERVAL = 0.006
+_RUNAWAY_MAX_STEPS = 16
+
 
 @dataclass
 class AudioColumnState:
@@ -120,6 +142,9 @@ class AudioRainSimulation:
         zero_intro_enabled: bool = True,
         zero_fade_duration: float = 1.6,
         zero_step_interval: float = 0.025,
+        spectrum_markers: bool = True,
+        spectrum_threshold: float = _SPECTRUM_THRESHOLD,
+        spectrum_bar_rows: int | None = None,
     ):
         self.metrics = metrics
         self.glyphs: tuple[str, ...] = tuple(glyphs) if glyphs else tuple(GLYPHS)
@@ -127,6 +152,29 @@ class AudioRainSimulation:
         self.zero_intro_enabled = zero_intro_enabled
         self.zero_fade_duration = zero_fade_duration
         self.zero_step_interval = zero_step_interval
+        self.spectrum_markers = bool(spectrum_markers)
+        self.spectrum_threshold = float(spectrum_threshold)
+
+        # first_row is the off-screen overscan row (-1); first_row + 1 is the
+        # first fully visible row at the very top of the window.
+        self._spectrum_row = metrics.first_row + 1
+
+        available_rows = max(
+            1, metrics.last_row - self._spectrum_row + 1
+        )
+        if spectrum_bar_rows is not None:
+            self._spectrum_max_rows = max(
+                1, min(int(spectrum_bar_rows), available_rows)
+            )
+        else:
+            proportional = int(
+                round(metrics.row_count * _SPECTRUM_BAR_MAX_FRACTION)
+            )
+            target = max(
+                _SPECTRUM_BAR_MIN_ROWS,
+                min(_SPECTRUM_BAR_HARD_MAX, proportional),
+            )
+            self._spectrum_max_rows = max(1, min(target, available_rows))
 
         self.grid = GridState(metrics)
 
@@ -236,23 +284,54 @@ class AudioRainSimulation:
                 _MIN_TRAIL_FADE, _MAX_TRAIL_FADE, effective
             )
 
-            state.accumulator += dt
-            if state.accumulator < state.step_interval:
-                continue
-            # Match the network flows: one row per step, discard the remainder
-            # rather than jumping many rows after a hitch.
-            state.accumulator = 0.0
+            # The red bar this column currently shows. While the head still has
+            # red glyphs below it inside the bar, it goes into "runaway": a much
+            # faster cadence that pushes it to the bar's lower red tip.
+            bar_length = self._spectrum_bar_length(
+                energy, self._spectrum_max_rows
+            )
+            bar_bottom = (
+                self._spectrum_row + bar_length - 1
+                if bar_length > 0
+                else None
+            )
+            runaway = (
+                bar_bottom is not None
+                and self._spectrum_row - 1 <= state.row < bar_bottom
+            )
+            effective_interval = (
+                _RUNAWAY_STEP_INTERVAL if runaway else state.step_interval
+            )
 
-            next_row = state.row + 1
-            if next_row > self.metrics.last_row:
-                # Persistent audio columns wrap back to the top instead of
-                # being destroyed like packet flows.
-                next_row = 0
-            state.row = next_row
+            state.accumulator += dt
+            if state.accumulator < effective_interval:
+                continue
 
             fraction = state.col / last_col if self.metrics.cols > 1 else 0.0
             trail_color = _column_color(fraction)
             glyph = random.choice(self.glyphs)
+
+            if runaway:
+                # Cover several bar rows in one update (bounded burst). The
+                # head lands exactly on the last red row and waits there.
+                time_steps = int(state.accumulator // _RUNAWAY_STEP_INTERVAL)
+                remaining = max(1, bar_bottom - state.row)
+                advance = max(
+                    1,
+                    min(time_steps, remaining, _RUNAWAY_MAX_STEPS),
+                )
+                state.row = min(state.row + advance, bar_bottom)
+                state.accumulator = 0.0
+            else:
+                # Match the network flows: one row per step, discard the
+                # remainder rather than jumping many rows after a hitch.
+                state.accumulator = 0.0
+                next_row = state.row + 1
+                if next_row > self.metrics.last_row:
+                    # Persistent audio columns wrap back to the top instead of
+                    # being destroyed like packet flows.
+                    next_row = 0
+                state.row = next_row
 
             self.grid.activate_head(
                 col=state.col,
@@ -263,8 +342,100 @@ class AudioRainSimulation:
                 trail_fade_duration=state.trail_fade_duration,
             )
 
+        if self.spectrum_markers:
+            self._update_spectrum_markers(energies)
+
         self._active_columns = active
         self.intro_active = bool(self.zero_streams)
+
+    # --------------------------------------------------- spectrum top bars
+    def _marker_glyph_for(self, col: int, depth: int) -> str:
+        """Stable filler glyph for an empty bar cell (no per-frame flicker)."""
+        index = int(
+            _unit_hash(col * 131 + depth * 17 + 5) * len(self.glyphs)
+        ) % len(self.glyphs)
+        return self.glyphs[index]
+
+    def _spectrum_bar_length(self, energy: float, max_rows: int) -> int:
+        """Number of red bar glyphs for a column at this energy (0..max)."""
+        if energy < self.spectrum_threshold or max_rows <= 0:
+            return 0
+        span = max(1e-6, 1.0 - self.spectrum_threshold)
+        normalized = _clamp01((energy - self.spectrum_threshold) / span)
+        normalized = normalized ** _SPECTRUM_BAR_GAMMA
+        return 1 + int(round(normalized * (max_rows - 1)))
+
+    def _update_spectrum_markers(self, energies: Sequence[float]) -> None:
+        """Paint energy-scaled red spectrum bars hanging from the top row.
+
+        Each active column grows a vertical red run downward from the first
+        visible row; its length follows that band's energy. Bars tint the rain
+        glyphs already in those cells. Cells that leave a shrinking bar are no
+        longer refreshed; once they age past the short red hold they are
+        recolored to the column's normal trail color and fade through the
+        ordinary grid aging, so the red merges into the green rain.
+        """
+        top_row = self._spectrum_row
+        max_rows = self._spectrum_max_rows
+        last_col = max(1, self.metrics.cols - 1)
+
+        # 1) Release transition for red cells that are no longer refreshed.
+        #    Runs before repainting so freshly painted cells (age ~0) are not
+        #    converted in the same pass.
+        for col, _row, cell in self.grid.visible_cells():
+            if cell.color_id != ColorId.SPECTRUM:
+                continue
+            if cell.age < _SPECTRUM_RED_HOLD:
+                continue
+            fraction = col / last_col if self.metrics.cols > 1 else 0.0
+            cell.color_id = _column_color(fraction)
+            cell.age = 0.0
+            cell.fade_duration = _SPECTRUM_GREEN_FADE
+            cell.dirty = True
+
+        # 2) Paint the current vertical bars.
+        for col in range(self.metrics.cols):
+            energy = energies[col] if col < len(energies) else 0.0
+            length = self._spectrum_bar_length(energy, max_rows)
+            if length <= 0:
+                continue
+
+            base_brightness = _clamp01(
+                _SPECTRUM_MIN_BRIGHTNESS
+                + (1.0 - _SPECTRUM_MIN_BRIGHTNESS) * energy
+            )
+
+            for depth in range(length):
+                row = top_row + depth
+                if row > self.metrics.last_row:
+                    break
+
+                existing = self.grid.get(col, row)
+
+                # Keep the bright falling head white as it crosses the bar.
+                if existing is not None and existing.color_id == ColorId.HEAD:
+                    continue
+
+                # Preserve the actual rain glyph; only fill empty cells.
+                glyph = (
+                    existing.glyph
+                    if existing is not None
+                    else self._marker_glyph_for(col, depth)
+                )
+
+                # Slight brightness falloff toward the lower tip of the bar.
+                tip = depth / max(1, length - 1)
+                brightness = _clamp01(base_brightness * (1.0 - 0.25 * tip))
+
+                self.grid.set_cell(
+                    col=col,
+                    row=row,
+                    glyph=glyph,
+                    color_id=ColorId.SPECTRUM,
+                    brightness=brightness,
+                    age=0.0,
+                    fade_duration=_SPECTRUM_RED_HOLD + _SPECTRUM_GREEN_FADE,
+                )
 
     # --------------------------------------------------------------- snapshot
     def snapshot(self) -> MatrixSnapshot:

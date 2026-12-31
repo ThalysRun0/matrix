@@ -139,7 +139,7 @@ python main.py --source dummy --renderer dummy --frames 600 --benchmark
 
 ### Audio spectrum mode
 
-Use `--mode audio` to drive the rain from an audio spectrum instead of packets. Low frequencies drive the left columns and high frequencies the right; amplitude controls fall speed, trail length, and brightness. The same zero loading wall, zero intro, and renderers are reused, and no renderer-specific audio code is involved.
+Use `--mode audio` to drive the rain from an audio spectrum instead of packets. Low frequencies drive the left columns and high frequencies the right; amplitude controls fall speed, trail length, and brightness. Sound-active columns also grow **red spectrum bars downward from the top row** whose length follows that band's energy; the bright falling head accelerates ("runs away") through the red bar and is pushed to its lower red tip before resuming normal falling. When the band falls quiet the red merges into the column's green trail and fades. The same zero loading wall, zero intro, and renderers are reused, and no renderer-specific audio code is involved.
 
 First list the devices PortAudio can see:
 
